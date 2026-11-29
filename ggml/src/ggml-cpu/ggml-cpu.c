@@ -314,7 +314,8 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q4_K,
         .vec_dot                  = ggml_vec_dot_q4_K_q8_K,
         .vec_dot_type             = GGML_TYPE_Q8_K,
-#if defined (__ARM_FEATURE_MATMUL_INT8)
+#if defined(__ARM_FEATURE_MATMUL_INT8) || (defined(__aarch64__) && defined(__ARM_NEON) && \
+    !defined(__ARM_FEATURE_DOTPROD) && !defined(__ARM_FEATURE_SVE) && !defined(__ARM_FEATURE_SME))
         .nrows                    = 2,
 #else
         .nrows                    = 1,
