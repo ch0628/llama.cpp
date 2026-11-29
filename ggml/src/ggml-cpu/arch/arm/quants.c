@@ -2331,9 +2331,104 @@ static inline svuint32_t ggml_decode_q4scales_and_mins_for_mmla(const uint32_t *
 }
 #endif
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__ARM_FEATURE_DOTPROD) && \
+    !defined(__ARM_FEATURE_MATMUL_INT8) && !defined(__ARM_FEATURE_SVE) && !defined(__ARM_FEATURE_SME)
+static inline int16x8_t ggml_q4_K_2x2_scales(const block_q4_K * x, uint32_t scales[4]) {
+    memcpy(scales, x->scales, 12);
+    const uint32x2_t mins = {
+        scales[1] & 0x3f3f3f3f,
+        ((scales[2] >> 4) & 0x0f0f0f0f) | (((scales[1] >> 6) & 0x03030303) << 4),
+    };
+    scales[1] = (scales[2] & 0x0f0f0f0f) | (((scales[0] >> 6) & 0x03030303) << 4);
+    scales[0] &= 0x3f3f3f3f;
+    return vreinterpretq_s16_u16(vmovl_u8(vreinterpret_u8_u32(mins)));
+}
+
+static inline int32_t ggml_q4_K_2x2_bias(int16x8_t sums, int16x8_t mins) {
+    return vaddvq_s32(vaddq_s32(vmull_s16(vget_low_s16(sums), vget_low_s16(mins)),
+                               vmull_s16(vget_high_s16(sums), vget_high_s16(mins))));
+}
+
+static inline int32x4x4_t ggml_q4_K_2x2_dot32(
+        int32x4x4_t acc, ggml_int8x16x2_t x0, ggml_int8x16x2_t x1,
+        ggml_int8x16x2_t y0, ggml_int8x16x2_t y1, int scale0, int scale1) {
+    const int32x4_t zero = vdupq_n_s32(0);
+    const int32x4_t p00 = ggml_vdotq_s32(ggml_vdotq_s32(zero, x0.val[0], y0.val[0]), x0.val[1], y0.val[1]);
+    const int32x4_t p10 = ggml_vdotq_s32(ggml_vdotq_s32(zero, x1.val[0], y0.val[0]), x1.val[1], y0.val[1]);
+    const int32x4_t p01 = ggml_vdotq_s32(ggml_vdotq_s32(zero, x0.val[0], y1.val[0]), x0.val[1], y1.val[1]);
+    const int32x4_t p11 = ggml_vdotq_s32(ggml_vdotq_s32(zero, x1.val[0], y1.val[0]), x1.val[1], y1.val[1]);
+    acc.val[0] = vmlaq_n_s32(acc.val[0], p00, scale0);
+    acc.val[1] = vmlaq_n_s32(acc.val[1], p10, scale1);
+    acc.val[2] = vmlaq_n_s32(acc.val[2], p01, scale0);
+    acc.val[3] = vmlaq_n_s32(acc.val[3], p11, scale1);
+    return acc;
+}
+
+static void ggml_vec_dot_q4_K_q8_K_2x2_neon(
+        int nb, float * GGML_RESTRICT s, size_t bs,
+        const block_q4_K * x0, const block_q4_K * x1,
+        const block_q8_K * y0, const block_q8_K * y1) {
+    const uint8x16_t mask = vdupq_n_u8(0x0f);
+    float sum00 = 0.0f, sum10 = 0.0f, sum01 = 0.0f, sum11 = 0.0f;
+
+    for (int i = 0; i < nb; ++i) {
+        uint32_t scales0[4], scales1[4];
+        const int16x8_t mins0 = ggml_q4_K_2x2_scales(x0 + i, scales0);
+        const int16x8_t mins1 = ggml_q4_K_2x2_scales(x1 + i, scales1);
+        const uint8_t * sc0 = (const uint8_t *) scales0;
+        const uint8_t * sc1 = (const uint8_t *) scales1;
+        const int16x8_t sums0 = vpaddq_s16(vld1q_s16(y0[i].bsums), vld1q_s16(y0[i].bsums + 8));
+        const int16x8_t sums1 = vpaddq_s16(vld1q_s16(y1[i].bsums), vld1q_s16(y1[i].bsums + 8));
+        const float dx0 = GGML_CPU_FP16_TO_FP32(x0[i].d);
+        const float dx1 = GGML_CPU_FP16_TO_FP32(x1[i].d);
+        const float dm0 = GGML_CPU_FP16_TO_FP32(x0[i].dmin);
+        const float dm1 = GGML_CPU_FP16_TO_FP32(x1[i].dmin);
+
+        // Keep the single-output order: subtract min, then add the scaled integer dot.
+        sum00 -= (y0[i].d * dm0) * ggml_q4_K_2x2_bias(sums0, mins0);
+        sum10 -= (y0[i].d * dm1) * ggml_q4_K_2x2_bias(sums0, mins1);
+        sum01 -= (y1[i].d * dm0) * ggml_q4_K_2x2_bias(sums1, mins0);
+        sum11 -= (y1[i].d * dm1) * ggml_q4_K_2x2_bias(sums1, mins1);
+
+        int32x4x4_t acc = {{vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0)}};
+        for (int j = 0; j < QK_K/64; ++j) {
+            const ggml_uint8x16x2_t bits0 = ggml_vld1q_u8_x2(x0[i].qs + 32*j);
+            const ggml_uint8x16x2_t bits1 = ggml_vld1q_u8_x2(x1[i].qs + 32*j);
+            ggml_int8x16x2_t q0, q1;
+            q0.val[0] = vreinterpretq_s8_u8(vandq_u8(bits0.val[0], mask));
+            q0.val[1] = vreinterpretq_s8_u8(vandq_u8(bits0.val[1], mask));
+            q1.val[0] = vreinterpretq_s8_u8(vandq_u8(bits1.val[0], mask));
+            q1.val[1] = vreinterpretq_s8_u8(vandq_u8(bits1.val[1], mask));
+            acc = ggml_q4_K_2x2_dot32(acc, q0, q1,
+                    ggml_vld1q_s8_x2(y0[i].qs + 64*j), ggml_vld1q_s8_x2(y1[i].qs + 64*j), sc0[2*j], sc1[2*j]);
+
+            q0.val[0] = vreinterpretq_s8_u8(vshrq_n_u8(bits0.val[0], 4));
+            q0.val[1] = vreinterpretq_s8_u8(vshrq_n_u8(bits0.val[1], 4));
+            q1.val[0] = vreinterpretq_s8_u8(vshrq_n_u8(bits1.val[0], 4));
+            q1.val[1] = vreinterpretq_s8_u8(vshrq_n_u8(bits1.val[1], 4));
+            acc = ggml_q4_K_2x2_dot32(acc, q0, q1,
+                    ggml_vld1q_s8_x2(y0[i].qs + 64*j + 32), ggml_vld1q_s8_x2(y1[i].qs + 64*j + 32), sc0[2*j + 1], sc1[2*j + 1]);
+        }
+
+        // abs(sum(q4*q8*scale)) <= 256*15*128*63 < 2^25.
+        sum00 += (y0[i].d * dx0) * vaddvq_s32(acc.val[0]);
+        sum10 += (y0[i].d * dx1) * vaddvq_s32(acc.val[1]);
+        sum01 += (y1[i].d * dx0) * vaddvq_s32(acc.val[2]);
+        sum11 += (y1[i].d * dx1) * vaddvq_s32(acc.val[3]);
+    }
+
+    // bs is in floats; input row strides are in bytes.
+    s[0] = sum00;
+    s[1] = sum10;
+    s[bs] = sum01;
+    s[bs + 1] = sum11;
+}
+#endif
+
 void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(n % QK_K == 0);
-#ifdef __ARM_FEATURE_MATMUL_INT8
+#if defined(__ARM_FEATURE_MATMUL_INT8) || (defined(__aarch64__) && defined(__ARM_NEON) && \
+    !defined(__ARM_FEATURE_DOTPROD) && !defined(__ARM_FEATURE_SVE) && !defined(__ARM_FEATURE_SME))
     assert((nrc == 2) || (nrc == 1));
 #else
     assert(nrc == 1);
@@ -2347,6 +2442,15 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const block_q8_K * GGML_RESTRICT y = vy;
 
     const int nb = n / QK_K;
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__ARM_FEATURE_DOTPROD) && \
+    !defined(__ARM_FEATURE_MATMUL_INT8) && !defined(__ARM_FEATURE_SVE) && !defined(__ARM_FEATURE_SME)
+    if (nrc == 2) {
+        ggml_vec_dot_q4_K_q8_K_2x2_neon(nb, s, bs, x, (const block_q4_K *) ((const uint8_t *) vx + bx),
+                                                 y, (const block_q8_K *) ((const uint8_t *) vy + by));
+        return;
+    }
+#endif
 
     static const uint32_t kmask1 = 0x3f3f3f3f;
     static const uint32_t kmask2 = 0x0f0f0f0f;

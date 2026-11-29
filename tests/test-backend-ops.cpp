@@ -4831,6 +4831,14 @@ struct test_mul_mat : public test_case {
     }
 };
 
+struct test_mul_mat_q4_k_2x2 : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+
+    std::string vars() override {
+        return "q4_k_2x2=1," + test_mul_mat::vars();
+    }
+};
+
 #define P 1.0f
 #define N -1.0f
 
@@ -9754,6 +9762,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(type_a,    GGML_TYPE_F32, 16,  1, 16*256, { 1,  1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(type_a,    GGML_TYPE_F32, 16,  8, 16*256, { 1,  1}, {1, 1}));
     }
+
+    // CPU row pairs, odd dimensions, padded rows and batch broadcast.
+    for (int64_t m : {64, 65, 66}) {
+        for (int64_t n : {1, 2, 3, 16, 17}) {
+            test_cases.emplace_back(new test_mul_mat_q4_k_2x2(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, n, 3*256, {1, 1}, {1, 1}));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_q4_k_2x2(GGML_TYPE_Q4_K, GGML_TYPE_F32, 64, 2, 256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_q4_k_2x2(GGML_TYPE_Q4_K, GGML_TYPE_F32, 64, 2, 7*256, {2, 2}, {2, 2}, {0, 1, 2, 3}, 8*256));
+    test_cases.emplace_back(new test_mul_mat_q4_k_2x2(GGML_TYPE_Q4_K, GGML_TYPE_F32, 64, 2, 3*256, {2, 2}, {1, 1}, {0, 2, 1, 3}));
 
     // Multi-column MMVQ coverage for the Q4_K weight-reuse path and a Q5_K control.
     for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
