@@ -46,8 +46,16 @@ static bool ggml_cpu_attn_timing_enabled() {
 
 static bool ggml_cpu_kv_coverage_enabled();
 
+static bool ggml_cpu_prefill_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("LLAMA_LLM_PREFILL_TIMING");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
 static bool ggml_cpu_attn_linking_enabled() {
-    return ggml_cpu_attn_diagnostic_enabled() || ggml_cpu_attn_timing_enabled() || ggml_cpu_kv_coverage_enabled();
+    return ggml_cpu_attn_diagnostic_enabled() || ggml_cpu_attn_timing_enabled() || ggml_cpu_kv_coverage_enabled() || ggml_cpu_prefill_enabled();
 }
 
 static bool ggml_cpu_kvb_diagnostic_enabled() {
@@ -154,6 +162,7 @@ struct ggml_cpu_kv_local_coverage {
 
 static std::mutex ggml_cpu_attn_diag_mutex;
 static std::unordered_map<const ggml_tensor *, ggml_cpu_attn_diag_entry> ggml_cpu_attn_diag_nodes;
+static std::unordered_map<const ggml_tensor *, ggml_cpu_prefill_node_info> ggml_cpu_prefill_nodes;
 static std::vector<ggml_cpu_kv_layout> ggml_cpu_kv_layouts;
 static std::vector<ggml_cpu_kv_coverage_record> ggml_cpu_kv_coverage_records;
 
@@ -509,6 +518,100 @@ extern "C" void ggml_cpu_attn_diag_clear_generation(uint64_t graph_generation) {
     for (auto it = ggml_cpu_attn_diag_nodes.begin(); it != ggml_cpu_attn_diag_nodes.end();) {
         it = it->second.graph_generation == graph_generation ? ggml_cpu_attn_diag_nodes.erase(it) : std::next(it);
     }
+    for (auto it = ggml_cpu_prefill_nodes.begin(); it != ggml_cpu_prefill_nodes.end();) {
+        it = it->second.link.graph_generation == graph_generation ? ggml_cpu_prefill_nodes.erase(it) : std::next(it);
+    }
+}
+
+extern "C" void ggml_cpu_prefill_bind_graph(const ggml_cgraph * graph, ggml_cpu_attn_diag_link link,
+        int32_t tokens, int32_t n_outputs, int32_t n_layers, int32_t n_deepstack, bool reused, bool supported) {
+    if (!ggml_cpu_prefill_enabled()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ggml_cpu_attn_diag_mutex);
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        ggml_cpu_prefill_nodes.erase(graph->nodes[i]);
+    }
+    if (link.request_id < 0 || !link.call_id || !link.execution_id || !link.stage ||
+            std::strcmp(link.stage, "PREFILL") != 0 || !link.input_kind ||
+            (std::strcmp(link.input_kind, "TEXT") != 0 && std::strcmp(link.input_kind, "VISUAL") != 0)) {
+        return;
+    }
+
+    auto find_name = [&](const char * name) {
+        int index = -1;
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            if (std::strcmp(graph->nodes[i]->name, name) == 0) {
+                if (index >= 0) { return -1; }
+                index = i;
+            }
+        }
+        return index;
+    };
+    std::vector<ggml_cpu_prefill_node_info> infos(graph->n_nodes);
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        infos[i] = {link, "OTHER", -1, i, graph->n_nodes, n_layers, n_deepstack, tokens, n_outputs, reused, false};
+    }
+    bool valid = supported && link.graph_generation != 0 && n_layers > 0;
+    auto assign = [&](int first, int last, const char * group, int layer) {
+        if (first < 0 || last < first || last >= graph->n_nodes) { valid = false; return; }
+        for (int i = first; i <= last; ++i) { infos[i].group = group; infos[i].layer = layer; }
+    };
+
+    int next = 0;
+    const int norm_marker = find_name("attn_norm-0");
+    int attn_start = norm_marker;
+    if (norm_marker >= 0 && graph->nodes[norm_marker]->op == GGML_OP_MUL) {
+        for (int i = 0; i < norm_marker; ++i) {
+            if (graph->nodes[i] == graph->nodes[norm_marker]->src[0] || graph->nodes[i] == graph->nodes[norm_marker]->src[1]) {
+                if (graph->nodes[i]->op == GGML_OP_RMS_NORM) { attn_start = i; }
+            }
+        }
+    }
+    if (attn_start < 0) { valid = false; }
+    if (attn_start > 0) { assign(0, attn_start - 1, "EMBEDDING", -1); }
+    next = attn_start;
+    for (int layer = 0; layer < n_layers; ++layer) {
+        char name[64];
+        std::snprintf(name, sizeof(name), "ffn_inp-%d", layer);
+        int end = find_name(name);
+        assign(next, end, "ATTENTION", layer);
+        next = end + 1;
+        std::snprintf(name, sizeof(name), "l_out-%d", layer);
+        end = find_name(name);
+        assign(next, end, "FFN", layer);
+        next = end + 1;
+        if (layer < n_deepstack) {
+            std::snprintf(name, sizeof(name), "deepstack_out-%d", layer);
+            end = find_name(name);
+            assign(next, end, "DEEPSTACK", layer);
+            next = end + 1;
+        }
+    }
+    const int final_norm = find_name("result_norm");
+    assign(next, final_norm, "FINAL_NORM", -1);
+    const int output = find_name("result_output");
+    if (output >= final_norm + 1) { assign(final_norm + 1, output, "LM_HEAD", -1); }
+    else { valid = false; }
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        infos[i].mapping_valid = valid;
+        ggml_cpu_prefill_nodes[graph->nodes[i]] = infos[i];
+    }
+    flockfile(stderr);
+    std::fprintf(stderr, "LLM_PREFILL_TIMING event=BIND schema_version=1 valid=%d reason=%s graph_generation=%llu execution_id=%llu call_id=%llu ubatch_idx=%lld request_id=%lld task_id=%lld slot_id=%lld stage=%s input_kind=%s tokens=%d n_outputs=%d layers=%d deepstack=%d reused=%d nodes=%d\n",
+        int(valid), valid ? "OK" : "UNSUPPORTED_GRAPH", (unsigned long long) link.graph_generation,
+        (unsigned long long) link.execution_id, (unsigned long long) link.call_id, (long long) link.ubatch_idx,
+        (long long) link.request_id, (long long) link.task_id, (long long) link.slot_id, link.stage, link.input_kind,
+        tokens, n_outputs, n_layers, n_deepstack, int(reused), graph->n_nodes);
+    funlockfile(stderr);
+}
+
+extern "C" bool ggml_cpu_prefill_get_info(const ggml_tensor * node, ggml_cpu_prefill_node_info * info) {
+    std::lock_guard<std::mutex> lock(ggml_cpu_attn_diag_mutex);
+    const auto it = ggml_cpu_prefill_nodes.find(node);
+    if (it == ggml_cpu_prefill_nodes.end()) { return false; }
+    *info = it->second;
+    return true;
 }
 
 static ggml_cpu_attn_diag_link ggml_cpu_attn_diag_lookup(const ggml_tensor * node) {

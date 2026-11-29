@@ -46,6 +46,24 @@ extern "C" {
     GGML_BACKEND_API int  ggml_cpu_attn_diag_get_link(const struct ggml_tensor * node, struct ggml_cpu_attn_diag_link * link);
     GGML_BACKEND_API void ggml_cpu_vision_group_timing_set_context(uint64_t phase_span_id, bool active);
 
+    struct ggml_cpu_prefill_node_info {
+        struct ggml_cpu_attn_diag_link link;
+        const char * group;
+        int32_t layer;
+        int32_t global_index;
+        int32_t graph_nodes;
+        int32_t n_layers;
+        int32_t n_deepstack;
+        int32_t tokens;
+        int32_t n_outputs;
+        bool reused;
+        bool mapping_valid;
+    };
+
+    GGML_BACKEND_API void ggml_cpu_prefill_bind_graph(const struct ggml_cgraph * graph, struct ggml_cpu_attn_diag_link link,
+            int32_t tokens, int32_t n_outputs, int32_t n_layers, int32_t n_deepstack, bool reused, bool supported);
+    GGML_BACKEND_API bool ggml_cpu_prefill_get_info(const struct ggml_tensor * node, struct ggml_cpu_prefill_node_info * info);
+
     // the compute plan that needs to be prepared for ggml_graph_compute()
     // since https://github.com/ggml-org/ggml/issues/287
     struct ggml_cplan {
