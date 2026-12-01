@@ -3072,7 +3072,7 @@ static void ggml_vec_dot_q6_K_q8_K_a72_2x2(int n, float * GGML_RESTRICT s, size_
 #endif
         const float d0 = GGML_CPU_FP16_TO_FP32(x0[i].d), d1 = GGML_CPU_FP16_TO_FP32(x1[i].d);
         const float scales[4] = { d0 * y0[i].d, d1 * y0[i].d, d0 * y1[i].d, d1 * y1[i].d };
-        sum = vmlaq_f32(sum, vcvtq_f32_s32(vld1q_s32(dots)), vld1q_f32(scales));
+        sum = vfmaq_f32(sum, vcvtq_f32_s32(vld1q_s32(dots)), vld1q_f32(scales));
     }
     vst1_f32(s, vget_low_f32(sum));
     vst1_f32(s + bs, vget_high_f32(sum));
