@@ -2349,14 +2349,22 @@ static inline int32_t ggml_q4_K_2x2_bias(int16x8_t sums, int16x8_t mins) {
                                vmull_s16(vget_high_s16(sums), vget_high_s16(mins))));
 }
 
+static inline int32x4_t ggml_q4_K_2x2_partial(ggml_int8x16x2_t x, ggml_int8x16x2_t y) {
+    // One scale group only: each lane has abs(sum) <= 4*15*128 = 7680.
+    int16x8_t h = vmull_s8(vget_low_s8(x.val[0]), vget_low_s8(y.val[0]));
+    h = vmlal_s8(h, vget_high_s8(x.val[0]), vget_high_s8(y.val[0]));
+    h = vmlal_s8(h, vget_low_s8(x.val[1]), vget_low_s8(y.val[1]));
+    h = vmlal_s8(h, vget_high_s8(x.val[1]), vget_high_s8(y.val[1]));
+    return vpaddlq_s16(h);
+}
+
 static inline int32x4x4_t ggml_q4_K_2x2_dot32(
         int32x4x4_t acc, ggml_int8x16x2_t x0, ggml_int8x16x2_t x1,
         ggml_int8x16x2_t y0, ggml_int8x16x2_t y1, int scale0, int scale1) {
-    const int32x4_t zero = vdupq_n_s32(0);
-    const int32x4_t p00 = ggml_vdotq_s32(ggml_vdotq_s32(zero, x0.val[0], y0.val[0]), x0.val[1], y0.val[1]);
-    const int32x4_t p10 = ggml_vdotq_s32(ggml_vdotq_s32(zero, x1.val[0], y0.val[0]), x1.val[1], y0.val[1]);
-    const int32x4_t p01 = ggml_vdotq_s32(ggml_vdotq_s32(zero, x0.val[0], y1.val[0]), x0.val[1], y1.val[1]);
-    const int32x4_t p11 = ggml_vdotq_s32(ggml_vdotq_s32(zero, x1.val[0], y1.val[0]), x1.val[1], y1.val[1]);
+    const int32x4_t p00 = ggml_q4_K_2x2_partial(x0, y0);
+    const int32x4_t p10 = ggml_q4_K_2x2_partial(x1, y0);
+    const int32x4_t p01 = ggml_q4_K_2x2_partial(x0, y1);
+    const int32x4_t p11 = ggml_q4_K_2x2_partial(x1, y1);
     acc.val[0] = vmlaq_n_s32(acc.val[0], p00, scale0);
     acc.val[1] = vmlaq_n_s32(acc.val[1], p10, scale1);
     acc.val[2] = vmlaq_n_s32(acc.val[2], p01, scale0);
