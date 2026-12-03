@@ -15,6 +15,10 @@
 #include <stdlib.h> // for qsort
 #include <stdio.h>  // for GGML_ASSERT
 
+#if defined(GGML_Q6_K_A72_VALIDATION) && !defined(GGML_Q6_K_A72_MULTI_OUTPUT)
+#error Q6_K A72 validation requires AArch64 NEON without DOTPROD, I8MM or SVE.
+#endif
+
 #define GROUP_MAX_EPS 1e-15f
 #define GROUP_MAX_EPS_IQ3_XXS 1e-8f
 #define GROUP_MAX_EPS_IQ2_S 1e-8f
@@ -2961,9 +2965,110 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+#ifdef GGML_Q6_K_A72_MULTI_OUTPUT
+#ifdef GGML_Q6_K_A72_VALIDATION
+GGML_BACKEND_API void ggml_q6_K_a72_validation_reset(void);
+GGML_BACKEND_API void ggml_q6_K_a72_validation_counts(uint64_t * single, uint64_t * multi);
+
+static uint64_t q6_K_a72_calls[2];
+
+GGML_BACKEND_API void ggml_q6_K_a72_validation_reset(void) {
+    __atomic_store_n(&q6_K_a72_calls[0], 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&q6_K_a72_calls[1], 0, __ATOMIC_RELAXED);
+}
+
+GGML_BACKEND_API void ggml_q6_K_a72_validation_counts(uint64_t * single, uint64_t * multi) {
+    *single = __atomic_load_n(&q6_K_a72_calls[0], __ATOMIC_RELAXED);
+    *multi  = __atomic_load_n(&q6_K_a72_calls[1], __ATOMIC_RELAXED);
+}
+
+static void ggml_q6_K_a72_validate_block(const block_q6_K * x, const block_q8_K * y, int32_t actual) {
+    int64_t expected = 0;
+    for (int p = 0; p < QK_K; ++p) {
+        const int group = (p % 128) / 32;
+        const int lo = x->ql[(p / 128) * 64 + p % 64];
+        const int hi = (x->qh[(p / 128) * 32 + p % 32] >> (2 * group)) & 3;
+        const int q = ((group < 2 ? lo & 15 : lo >> 4) | (hi << 4)) - 32;
+        expected += (int64_t) q * x->scales[p / 16] * y->qs[p];
+    }
+    GGML_ASSERT(expected == actual);
+}
+#endif
+
+static inline int32x4_t ggml_q6_K_a72_dot(int8x16_t q, int8x16_t y) {
+    const int16x8_t lo = vmull_s8(vget_low_s8(q), vget_low_s8(y));
+    const int16x8_t hi = vmull_s8(vget_high_s8(q), vget_high_s8(y));
+    // q is in [-32, 31]; a pair is in [-8128, 8192], safe in int16.
+    return vpaddlq_s16(vaddq_s16(lo, hi));
+}
+
+static void ggml_vec_dot_q6_K_q8_K_a72_2x2(int n, float * GGML_RESTRICT s, size_t bs,
+        const block_q6_K * x0, const block_q6_K * x1, const block_q8_K * y0, const block_q8_K * y1) {
+    const uint8x16_t m4 = vdupq_n_u8(15);
+    const uint8x16_t m2 = vdupq_n_u8(3);
+    const int8x16_t m32 = vdupq_n_s8(32);
+    const int nb = n / QK_K;
+    float32x4_t sum = vdupq_n_f32(0);
+
+    for (int i = 0; i < nb; ++i) {
+        int32x4_t a00 = vdupq_n_s32(0), a10 = vdupq_n_s32(0);
+        int32x4_t a01 = vdupq_n_s32(0), a11 = vdupq_n_s32(0);
+
+        for (int j = 0; j < 2; ++j) {
+            for (int l = 0; l < 2; ++l) {
+                const int off = j * 128 + l * 16;
+                const uint8x16_t h0 = vld1q_u8(x0[i].qh + j * 32 + l * 16);
+                const uint8x16_t h1 = vld1q_u8(x1[i].qh + j * 32 + l * 16);
+                const uint8x16_t lo0 = vld1q_u8(x0[i].ql + j * 64 + l * 16);
+                const uint8x16_t lo1 = vld1q_u8(x1[i].ql + j * 64 + l * 16);
+                const uint8x16_t hi0 = vld1q_u8(x0[i].ql + j * 64 + l * 16 + 32);
+                const uint8x16_t hi1 = vld1q_u8(x1[i].ql + j * 64 + l * 16 + 32);
+
+#define GGML_Q6_K_A72_ACC(G, L0, L1, H0, H1) do { \
+    const int8x16_t q0 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8((L0), vshlq_n_u8(vandq_u8((H0), m2), 4))), m32); \
+    const int8x16_t q1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8((L1), vshlq_n_u8(vandq_u8((H1), m2), 4))), m32); \
+    const int8x16_t v0 = vld1q_s8(y0[i].qs + off + (G) * 32); \
+    const int8x16_t v1 = vld1q_s8(y1[i].qs + off + (G) * 32); \
+    const int sc0 = x0[i].scales[j * 8 + l + (G) * 2]; \
+    const int sc1 = x1[i].scales[j * 8 + l + (G) * 2]; \
+    a00 = vmlaq_n_s32(a00, ggml_q6_K_a72_dot(q0, v0), sc0); \
+    a10 = vmlaq_n_s32(a10, ggml_q6_K_a72_dot(q1, v0), sc1); \
+    a01 = vmlaq_n_s32(a01, ggml_q6_K_a72_dot(q0, v1), sc0); \
+    a11 = vmlaq_n_s32(a11, ggml_q6_K_a72_dot(q1, v1), sc1); \
+} while (0)
+
+                GGML_Q6_K_A72_ACC(0, vandq_u8(lo0, m4), vandq_u8(lo1, m4), h0, h1);
+                GGML_Q6_K_A72_ACC(1, vandq_u8(hi0, m4), vandq_u8(hi1, m4), vshrq_n_u8(h0, 2), vshrq_n_u8(h1, 2));
+                GGML_Q6_K_A72_ACC(2, vshrq_n_u8(lo0, 4), vshrq_n_u8(lo1, 4), vshrq_n_u8(h0, 4), vshrq_n_u8(h1, 4));
+                GGML_Q6_K_A72_ACC(3, vshrq_n_u8(hi0, 4), vshrq_n_u8(hi1, 4), vshrq_n_u8(h0, 6), vshrq_n_u8(h1, 6));
+#undef GGML_Q6_K_A72_ACC
+            }
+        }
+
+        const int32_t dots[4] = {
+            vaddvq_s32(a00),
+            vaddvq_s32(a10),
+            vaddvq_s32(a01),
+            vaddvq_s32(a11),
+        };
+#ifdef GGML_Q6_K_A72_VALIDATION
+        ggml_q6_K_a72_validate_block(x0 + i, y0 + i, dots[0]);
+        ggml_q6_K_a72_validate_block(x1 + i, y0 + i, dots[1]);
+        ggml_q6_K_a72_validate_block(x0 + i, y1 + i, dots[2]);
+        ggml_q6_K_a72_validate_block(x1 + i, y1 + i, dots[3]);
+#endif
+        const float d0 = GGML_CPU_FP16_TO_FP32(x0[i].d), d1 = GGML_CPU_FP16_TO_FP32(x1[i].d);
+        const float scales[4] = { d0 * y0[i].d, d1 * y0[i].d, d0 * y1[i].d, d1 * y1[i].d };
+        sum = vfmaq_f32(sum, vcvtq_f32_s32(vld1q_s32(dots)), vld1q_f32(scales));
+    }
+    vst1_f32(s, vget_low_f32(sum));
+    vst1_f32(s + bs, vget_high_f32(sum));
+}
+#endif
+
 void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(n % QK_K == 0);
-#ifdef __ARM_FEATURE_MATMUL_INT8
+#if defined(__ARM_FEATURE_MATMUL_INT8) || defined(GGML_Q6_K_A72_MULTI_OUTPUT)
     assert((nrc == 2) || (nrc == 1));
 #else
     assert(nrc == 1);
@@ -2977,6 +3082,31 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const block_q8_K * GGML_RESTRICT y = vy;
 
     const int nb = n / QK_K;
+
+#ifdef GGML_Q6_K_A72_MULTI_OUTPUT
+#ifdef GGML_Q6_K_A72_VALIDATION
+    if (nrc == 1) {
+        __atomic_fetch_add(&q6_K_a72_calls[0], 1, __ATOMIC_RELAXED);
+    }
+#endif
+    if (nrc == 2) {
+        GGML_ASSERT(bs >= 2 && bx >= nb * sizeof(block_q6_K) && by >= nb * sizeof(block_q8_K));
+        const block_q6_K * x1 = (const block_q6_K *) ((const uint8_t *) vx + bx);
+        const block_q8_K * y1 = (const block_q8_K *) ((const uint8_t *) vy + by);
+        if (nb < 2) {
+            ggml_vec_dot_q6_K_q8_K(n, s,        0, x,  0, y,  0, 1);
+            ggml_vec_dot_q6_K_q8_K(n, s + 1,    0, x1, 0, y,  0, 1);
+            ggml_vec_dot_q6_K_q8_K(n, s + bs,   0, x,  0, y1, 0, 1);
+            ggml_vec_dot_q6_K_q8_K(n, s + bs+1, 0, x1, 0, y1, 0, 1);
+        } else {
+#ifdef GGML_Q6_K_A72_VALIDATION
+            __atomic_fetch_add(&q6_K_a72_calls[1], 1, __ATOMIC_RELAXED);
+#endif
+            ggml_vec_dot_q6_K_q8_K_a72_2x2(n, s, bs, x, x1, y, y1);
+        }
+        return;
+    }
+#endif
 
 #ifdef __ARM_FEATURE_SVE
     const int vector_length = ggml_cpu_get_sve_cnt()*8;
