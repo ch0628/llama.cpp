@@ -28,8 +28,16 @@ inline bool llama_kv_page_coverage_enabled() {
     return enabled;
 }
 
+inline bool llama_llm_prefill_timing_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("LLAMA_LLM_PREFILL_TIMING");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
 inline bool llama_attn_linking_enabled() {
-    return llama_attn_diagnostic_enabled() || llama_cpu_attn_timing_enabled() || llama_kv_page_coverage_enabled();
+    return llama_attn_diagnostic_enabled() || llama_cpu_attn_timing_enabled() || llama_kv_page_coverage_enabled() || llama_llm_prefill_timing_enabled();
 }
 
 inline bool llama_kvb_diagnostic_enabled() {

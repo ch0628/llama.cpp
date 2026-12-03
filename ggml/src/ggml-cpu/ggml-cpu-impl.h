@@ -22,6 +22,27 @@ enum ggml_cpu_attn_kernel_path {
     GGML_CPU_ATTN_KERNEL_SPLIT_KV,
 };
 
+enum ggml_cpu_p11_stage {
+    GGML_CPU_P11_ACT_QUANT = 0,
+    GGML_CPU_P11_K_PACK,
+    GGML_CPU_P11_QK,
+    GGML_CPU_P11_SOFTMAX,
+    GGML_CPU_P11_V_PACK,
+    GGML_CPU_P11_PV,
+    GGML_CPU_P11_COUNT,
+};
+
+struct ggml_cpu_p11_worker {
+    uint64_t elapsed_ns[GGML_CPU_P11_COUNT];
+    uint64_t calls[GGML_CPU_P11_COUNT];
+    uint64_t start_ns, end_ns;
+    int fused;
+    int matmul_path;
+    bool clock_failed;
+};
+
+uint64_t ggml_cpu_p11_now_ns(void);
+
 struct ggml_compute_params {
     // ith = thread index, nth = number of threads
     int ith, nth;
@@ -36,7 +57,21 @@ struct ggml_compute_params {
     bool use_ref;
 
     enum ggml_cpu_attn_kernel_path * attn_timing_path;
+    struct ggml_cpu_p11_worker * p11_detail;
 };
+
+static inline uint64_t ggml_cpu_p11_begin(const struct ggml_compute_params * params) {
+    return params->p11_detail ? ggml_cpu_p11_now_ns() : 0;
+}
+
+static inline void ggml_cpu_p11_end(const struct ggml_compute_params * params, enum ggml_cpu_p11_stage stage, uint64_t start) {
+    struct ggml_cpu_p11_worker * worker = params->p11_detail;
+    if (!worker) { return; }
+    const uint64_t end = ggml_cpu_p11_now_ns();
+    if (!start || end < start) { worker->clock_failed = true; return; }
+    worker->elapsed_ns[stage] += end - start;
+    ++worker->calls[stage];
+}
 
 
 #if defined(_MSC_VER)

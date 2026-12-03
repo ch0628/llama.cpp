@@ -4251,6 +4251,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
     }
 
     void forward_mul_mat(ggml_compute_params * params, ggml_tensor * op) {
+        if (params->p11_detail) { params->p11_detail->matmul_path = 2; }
         const ggml_tensor * src0 = op->src[0];
         const ggml_tensor * src1 = op->src[1];
         ggml_tensor *       dst  = op;
@@ -4293,6 +4294,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         // INFO: Quantization is done in planes to avoid extra complexity in chunking.
         // Flattening dimensions not multiple of INTER_SIZE would require extra handling depending on how
         // the planes are broadcast.
+        const uint64_t p11_quant_start = ggml_cpu_p11_begin(params);
         for (int64_t i12 = 0; i12 < ne12; i12++) {
             char * data_ptr  = (char *) src1->data + i12 * nb12;
             char * wdata_ptr = wdata + i12 * nbw2;
@@ -4307,6 +4309,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 from_float((float *) (data_ptr + i11 * nb11), (void *) (wdata_ptr + i11 * nbw1), ne10);
             }
         }
+
+        ggml_cpu_p11_end(params, GGML_CPU_P11_ACT_QUANT, p11_quant_start);
 
         // disable for NUMA
         const bool disable_chunking = ggml_is_numa();

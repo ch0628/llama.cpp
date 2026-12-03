@@ -530,6 +530,12 @@ struct ggml_cpu_vision_op_worker {
     uint64_t next_start_ns;
 };
 
+struct ggml_cpu_prefill_worker {
+    uint64_t start_ns;
+    uint64_t end_ns;
+    int fused;
+};
+
 struct ggml_threadpool {
     ggml_mutex_t mutex;       // mutex for cond.var
     ggml_cond_t  cond;        // cond.var for waiting for new work
@@ -578,6 +584,18 @@ struct ggml_threadpool {
     size_t vision_op_worker_capacity;
     size_t vision_op_node_capacity;
     bool vision_op_active;
+
+    struct ggml_cpu_prefill_worker * prefill_workers;
+    struct ggml_cpu_prefill_node_info * prefill_infos;
+    size_t prefill_worker_capacity;
+    size_t prefill_node_capacity;
+    uint64_t prefill_part_id;
+    bool prefill_active;
+
+    struct ggml_cpu_p11_worker * p11_workers;
+    size_t p11_capacity;
+    uint64_t p11_graph_id;
+    bool p11_active;
 
     enum ggml_status ec;
 };
@@ -1334,6 +1352,8 @@ void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
 
+    if (params->p11_detail) { params->p11_detail->matmul_path = 1; }
+
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
 
@@ -1401,6 +1421,7 @@ UseGgmlGemm1:;
 #endif
 
     if (src1->type != vec_dot_type) {
+        const uint64_t p11_quant_start = ggml_cpu_p11_begin(params);
         char * wdata = params->wdata;
 
         const size_t nbw0 = ggml_type_size(vec_dot_type);
@@ -1435,6 +1456,7 @@ UseGgmlGemm1:;
             }
         }
     #endif
+        ggml_cpu_p11_end(params, GGML_CPU_P11_ACT_QUANT, p11_quant_start);
     }
 
     if (ith == 0) {
@@ -2855,6 +2877,9 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
     free(threadpool->vision_timing_node_segments);
     free(threadpool->vision_op_workers);
     free(threadpool->vision_op_categories);
+    free(threadpool->prefill_workers);
+    free(threadpool->prefill_infos);
+    free(threadpool->p11_workers);
     ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
 }
 
@@ -3161,6 +3186,11 @@ static bool ggml_cpu_attn_timing_raw = false; // initialized once in ggml_cpu_in
 static bool ggml_cpu_vision_group_timing = false; // initialized once in ggml_cpu_init(), read-only afterwards
 static bool ggml_cpu_vision_op_timing = false;    // requires vision group timing
 static bool ggml_cpu_vision_op_timing_raw = false;
+static bool ggml_cpu_prefill_timing = false;
+static bool ggml_cpu_prefill_raw = false;
+static bool ggml_cpu_p11_detail = false;
+static atomic_uint_fast64_t ggml_cpu_p11_next_graph_id = 0;
+static atomic_uint_fast64_t ggml_cpu_prefill_next_part_id = 0;
 static atomic_uint_fast64_t ggml_cpu_vision_group_next_execution_id = 0;
 static atomic_uint_fast64_t ggml_cpu_vision_group_phase_span_id = 0;
 static atomic_bool ggml_cpu_vision_group_context_active = false;
@@ -3825,6 +3855,9 @@ static void ggml_cpu_attn_timing_emit(const struct ggml_threadpool * tp) {
     }
 }
 
+#include "ggml-cpu-prefill.h"
+#include "ggml-cpu-p11.h"
+
 static void ggml_cpu_vision_group_timing_emit(const struct ggml_threadpool * tp) {
     const int n_threads = tp->vision_timing_n_threads;
     uint64_t group_elapsed[GGML_CPU_VISION_GROUP_COUNT] = { 0 };
@@ -4063,6 +4096,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         /*.threadpool =*/ tp,
         /*.use_ref    =*/ cplan->use_ref,
         /*.attn_timing_path =*/ NULL,
+        /*.p11_detail =*/ NULL,
     };
 
 #ifdef GGML_USE_OPENMP
@@ -4106,6 +4140,19 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
+        const int p11_node_n = node_n;
+        struct ggml_cpu_p11_worker * p11_worker = tp->p11_active ?
+            &tp->p11_workers[(size_t) node_n * params.nth + state->ith] : NULL;
+        params.p11_detail = p11_worker;
+        const bool p11_own_wall = p11_worker && !tp->prefill_active && node->op != GGML_OP_FLASH_ATTN_EXT &&
+            (!tp->vision_op_active || tp->vision_op_categories[node_n] == GGML_CPU_VISION_OP_NONE);
+        if (p11_own_wall) { p11_worker->start_ns = ggml_cpu_attn_timing_now_ns(); }
+        const int prefill_node_n = node_n;
+        struct ggml_cpu_prefill_worker * prefill_worker = NULL;
+        if (tp->prefill_active && node->op != GGML_OP_FLASH_ATTN_EXT) {
+            prefill_worker = &tp->prefill_workers[(size_t) node_n * params.nth + state->ith];
+            prefill_worker->start_ns = ggml_cpu_attn_timing_now_ns();
+        }
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
         if (n_fused > 0) {
             node_n += n_fused;
@@ -4132,6 +4179,16 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 params.attn_timing_path = NULL;
             }
         }
+
+        if (prefill_worker) {
+            prefill_worker->end_ns = ggml_cpu_attn_timing_now_ns();
+            prefill_worker->fused = node_n - prefill_node_n;
+        }
+        if (p11_worker) {
+            if (p11_own_wall) { p11_worker->end_ns = ggml_cpu_attn_timing_now_ns(); }
+            p11_worker->fused = node_n - p11_node_n;
+        }
+        params.p11_detail = NULL;
 
         if (state->ith == 0 && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
@@ -4165,6 +4222,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     }
     if (state->ith == 0 && tp->vision_op_active) {
         ggml_cpu_vision_op_timing_emit(tp);
+    }
+    if (state->ith == 0 && tp->prefill_active) {
+        ggml_cpu_prefill_emit(tp);
+    }
+    if (state->ith == 0 && tp->p11_active) {
+        ggml_cpu_p11_emit(tp);
     }
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
@@ -4356,6 +4419,16 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->vision_op_worker_capacity = 0;
         threadpool->vision_op_node_capacity = 0;
         threadpool->vision_op_active = false;
+        threadpool->prefill_workers = NULL;
+        threadpool->prefill_infos = NULL;
+        threadpool->prefill_worker_capacity = 0;
+        threadpool->prefill_node_capacity = 0;
+        threadpool->prefill_part_id = 0;
+        threadpool->prefill_active = false;
+        threadpool->p11_workers = NULL;
+        threadpool->p11_capacity = 0;
+        threadpool->p11_graph_id = 0;
+        threadpool->p11_active = false;
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
 
@@ -4450,6 +4523,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     ggml_cpu_attn_timing_prepare(threadpool, cgraph, n_threads);
     ggml_cpu_vision_group_timing_prepare(threadpool, cgraph, n_threads);
     ggml_cpu_vision_op_timing_prepare(threadpool, cgraph, n_threads);
+    ggml_cpu_prefill_prepare(threadpool, cgraph, n_threads);
+    ggml_cpu_p11_prepare(threadpool, cgraph, n_threads);
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
@@ -4974,6 +5049,24 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("LLAMA_VISION_GROUP_TIMING");
             ggml_cpu_vision_group_timing = env != NULL && env[0] == '1' && env[1] == '\0';
+        }
+
+        {
+            const char * env = getenv("LLAMA_LLM_PREFILL_TIMING");
+            ggml_cpu_prefill_timing = env != NULL && env[0] == '1' && env[1] == '\0';
+            env = getenv("LLAMA_LLM_PREFILL_TIMING_RAW");
+            ggml_cpu_prefill_raw = ggml_cpu_prefill_timing && env != NULL && env[0] == '1' && env[1] == '\0';
+            if (ggml_cpu_prefill_timing && !ggml_cpu_attn_timing) {
+                fprintf(stderr, "LLM_PREFILL_TIMING event=CONFIG schema_version=1 valid=0 reason=P4_REQUIRED\n");
+            }
+        }
+
+        {
+            const char * env = getenv("LLAMA_P11_DETAIL");
+            ggml_cpu_p11_detail = env != NULL && env[0] == '1' && env[1] == '\0';
+            if (ggml_cpu_p11_detail && (!ggml_cpu_prefill_timing || !ggml_cpu_vision_group_timing || !ggml_cpu_attn_timing)) {
+                fprintf(stderr, "P11_TIMING event=ERROR valid=0 reason=REQUIRES_PREFILL_VISION_GROUP_P4\n");
+            }
         }
 
         {

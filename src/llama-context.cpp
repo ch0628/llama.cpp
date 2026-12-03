@@ -1734,6 +1734,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         link.stage = call.stage;
         link.input_kind = call.input_kind;
         const int bound_nodes = ggml_cpu_attn_diag_bind_graph(res->get_gf(), link);
+        if (llama_llm_prefill_timing_enabled()) {
+            ggml_cpu_prefill_bind_graph(res->get_gf(), link, ubatch.n_tokens, n_outputs,
+                model.hparams.n_layer(), model.hparams.n_deepstack_layers, graph_reused, model.arch == LLM_ARCH_QWEN3VL);
+        }
         if (llama_attn_diagnostic_enabled()) {
             flockfile(stderr);
             std::fprintf(stderr, "ATTN_DIAG event=UBATCH graph=%p graph_generation=%llu execution_id=%llu bound_nodes=%d request_id=%lld task_id=%lld slot_id=%lld call_id=%llu ubatch_idx=%lld stage=%s input_kind=%s tokens=%u seqs=%u reused=%d\n",
