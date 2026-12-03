@@ -3,6 +3,7 @@
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
 #include "binary-ops.h"
+#include "flash-attn-kpack.h"
 #include "simd-gemm.h"
 #include "ggml.h"
 #include "unary-ops.h"
@@ -9830,18 +9831,23 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
             // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim)
             // Zero-pad the last tile so the GEMM always operates on KV_TILE_SZ columns
+            const char * k_tile_data = (const char *) k->data + ic*nbk1 + ik2*nbk2 + ik3*nbk3;
+            const bool k_packed = ggml_cpu_flash_attn_try_pack_k(K_f32, k_tile_data, kv_type, DK, kv_tile, KV_TILE_SZ, nbk1);
             for (int tk = 0; tk < kv_tile; tk++) {
                 const char * k_data = (const char *)k->data + (ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
                 ggml_cpu_kv_coverage_mark(k_coverage, k_data, ggml_row_size(k->type, DK), ic + tk, ik2);
+                if (k_packed) {
+                    continue;
+                }
                 if (kv_type == GGML_TYPE_F16) {
-                    const ggml_fp16_t * k_f16 = (const ggml_fp16_t *)k_data;
                     for (int64_t dk = 0; dk < DK; dk++) {
-                        K_f32[dk * KV_TILE_SZ + tk] = GGML_CPU_FP16_TO_FP32(k_f16[dk]);
+                        ggml_fp16_t value;
+                        memcpy(&value, k_data + dk * sizeof(value), sizeof(value));
+                        K_f32[dk * KV_TILE_SZ + tk] = GGML_CPU_FP16_TO_FP32(value);
                     }
                 } else {
-                    const float * k_f32_src = (const float *)k_data;
                     for (int64_t dk = 0; dk < DK; dk++) {
-                        K_f32[dk * KV_TILE_SZ + tk] = k_f32_src[dk];
+                        memcpy(K_f32 + dk * KV_TILE_SZ + tk, k_data + dk * sizeof(float), sizeof(float));
                     }
                 }
             }

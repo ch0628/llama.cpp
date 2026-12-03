@@ -50,6 +50,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/unary-ops.h
         ggml-cpu/unary-ops.cpp
         ggml-cpu/simd-mappings.h
+        ggml-cpu/flash-attn-kpack.h
         ggml-cpu/vec.h
         ggml-cpu/vec.cpp
         ggml-cpu/ops.h
