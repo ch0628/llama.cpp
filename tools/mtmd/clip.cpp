@@ -160,6 +160,7 @@ struct clip_ctx {
     ggml_backend_t backend = nullptr;
     ggml_backend_t backend_cpu = nullptr;
     ggml_backend_buffer_ptr buf;
+    ggml_backend_buffer_ptr buf_repack;
 
 
     int max_nodes = 8192;
@@ -231,6 +232,7 @@ struct clip_ctx {
     }
 
     ~clip_ctx() {
+        sched.reset();
         ggml_backend_free(backend);
         if (backend != backend_cpu) {
             ggml_backend_free(backend_cpu);
@@ -242,6 +244,115 @@ struct clip_ctx {
         return model.proj_type;
     }
 };
+
+// Only direct, unchanged MatMul weights in the reviewed graph builders are eligible.
+static std::unordered_set<ggml_tensor *> vision_matmul_weights(const clip_model & model) {
+    std::unordered_set<ggml_tensor *> weights;
+    for (const auto & layer : model.layers) {
+        for (auto * t : {layer.qkv_w, layer.o_w, layer.ff_up_w, layer.ff_gate_w, layer.ff_down_w}) {
+            if (t) {
+                weights.insert(t);
+            }
+        }
+    }
+    return weights;
+}
+
+static ggml_backend_buffer_type_t vision_repack_buffer_type(ggml_backend_buffer_type_t buft, const char * & reason) {
+    reason = "disabled-by-env";
+    const char * enabled = std::getenv("MTMD_VISION_REPACK");
+    if (!enabled || std::strcmp(enabled, "1") != 0) {
+        return nullptr;
+    }
+    // The default CPU buffer has no device. Resolve the CPU as in the LLM loader.
+    auto dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    reason = "no-cpu-device";
+    if (!dev) {
+        return nullptr;
+    }
+    // Repacked data cannot be copied to other backends as ordinary quantized weights.
+    reason = "not-cpu-default-buffer";
+    if (buft != ggml_backend_dev_buffer_type(dev)) {
+        return nullptr;
+    }
+    auto buffer_dev = ggml_backend_buft_get_device(buft);
+    reason = "default-buffer-device-mismatch";
+    if (buffer_dev && buffer_dev != dev) {
+        return nullptr;
+    }
+    auto reg = ggml_backend_dev_backend_reg(dev);
+    reason = "no-cpu-registry";
+    if (!reg) {
+        return nullptr;
+    }
+    auto get_extra = reinterpret_cast<ggml_backend_dev_get_extra_bufts_t>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts"));
+    reason = "no-extra-bufts-proc";
+    if (!get_extra) {
+        return nullptr;
+    }
+    auto * extra = get_extra(dev);
+    reason = "empty-extra-bufts";
+    if (!extra || !*extra) {
+        return nullptr;
+    }
+    reason = "cpu-repack-not-found";
+    for (; *extra; ++extra) {
+        if (std::strcmp(ggml_backend_buft_name(*extra), "CPU_REPACK") == 0) {
+            reason = "repack-device-mismatch";
+            if (ggml_backend_buft_get_device(*extra) != dev) {
+                return nullptr;
+            }
+            reason = "available";
+            return *extra;
+        }
+    }
+    return nullptr;
+}
+
+static bool vision_repack_supported(ggml_tensor * t, ggml_backend_buffer_type_t buft) {
+    ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead() * 4, nullptr, true}));
+    ggml_backend_buffer_ptr probe(ggml_backend_buft_alloc_buffer(buft, 0));
+    if (!ctx || !probe) {
+        throw std::runtime_error("failed to create vision repack support probe");
+    }
+    auto * w = ggml_dup_tensor(ctx.get(), t);
+    w->buffer = probe.get();
+    w->flags |= GGML_TENSOR_FLAG_VISION_REPACK;
+    auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, t->ne[0], 4);
+    return ggml_backend_dev_supports_op(ggml_backend_buft_get_device(buft), ggml_mul_mat(ctx.get(), w, x));
+}
+
+static bool vision_repack_graph_supported(const clip_ctx & ctx, ggml_cgraph * graph) {
+    if (!ctx.buf_repack) {
+        return true;
+    }
+    const bool diagnostic = std::getenv("MTMD_VISION_REPACK_DIAG") != nullptr;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        auto * op = ggml_graph_node(graph, i);
+        if (op->view_src && op->view_src->buffer == ctx.buf_repack.get()) {
+            LOG_ERR("%s: view of repacked vision weight %s\n", __func__, op->view_src->name);
+            return false;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            auto * w = op->src[j];
+            if (!w || w->buffer != ctx.buf_repack.get()) {
+                continue;
+            }
+            if (j != 0 || op->op != GGML_OP_MUL_MAT || !op->src[1] || op->src[1]->ne[3] != 1 ||
+                    !ggml_is_contiguous(op->src[1]) || !ggml_backend_dev_supports_op(ggml_backend_get_device(ctx.backend_cpu), op)) {
+                LOG_ERR("%s: unsupported use of repacked vision weight %s\n", __func__, w->name);
+                return false;
+            }
+            if (diagnostic) {
+                LOG_INF("vision_repack_graph: weight=%s op=%s activation=%s shape=%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "\n",
+                        w->name, ggml_op_name(op->op), ggml_type_name(op->src[1]->type),
+                        op->src[1]->ne[0], op->src[1]->ne[1], op->src[1]->ne[2], op->src[1]->ne[3]);
+            }
+        }
+    }
+    return true;
+}
 
 //
 // clip_graph
@@ -3600,7 +3711,80 @@ struct clip_model_loader {
 
             // alloc memory and offload data
             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
+            const bool diagnostic = std::getenv("MTMD_VISION_REPACK_DIAG") != nullptr;
+            const char * buffer_reason = "not-qwen3vl-cpu";
+            auto repack_buft = !ctx_clip.no_alloc && ctx_clip.backend == ctx_clip.backend_cpu &&
+                    model.proj_type == PROJECTOR_TYPE_QWEN3VL ? vision_repack_buffer_type(buft, buffer_reason) : nullptr;
+            if (diagnostic) {
+                LOG_INF("vision_repack: buffer=%s buffer_device=%p cpu_device=%p extra=%s reason=%s\n",
+                        ggml_backend_buft_name(buft), (void *) ggml_backend_buft_get_device(buft),
+                        (void *) ggml_backend_get_device(ctx_clip.backend_cpu),
+                        repack_buft ? ggml_backend_buft_name(repack_buft) : "none", buffer_reason);
+            }
+            if (repack_buft || diagnostic) {
+                const auto weights = vision_matmul_weights(model);
+                std::vector<ggml_tensor *> repacked;
+                size_t fallback = 0;
+                for (auto * t = ggml_get_first_tensor(ctx_clip.ctx_data.get()); t; t = ggml_get_next_tensor(ctx_clip.ctx_data.get(), t)) {
+                    const char * reason = "selected";
+                    if (!repack_buft) {
+                        reason = buffer_reason;
+                    } else if (!weights.count(t)) {
+                        reason = "unreviewed-operation-role-or-projector";
+                    } else if (t->type != GGML_TYPE_Q8_0) {
+                        reason = "not-q8_0";
+                    } else if (ggml_n_dims(t) != 2 || !ggml_is_contiguous(t) || t->view_src ||
+                               t->ne[0] % ggml_blck_size(t->type) != 0 || t->ne[1] % 4 != 0) {
+                        reason = "unsupported-shape-or-view";
+                    } else if (!vision_repack_supported(t, repack_buft)) {
+                        reason = "official-backend-rejects-mul-mat";
+                    }
+                    if (std::strcmp(reason, "selected") == 0) {
+                        repacked.push_back(t);
+                    } else {
+                        ++fallback;
+                    }
+                    if (diagnostic) {
+                        LOG_INF("vision_repack: tensor=%s type=%s shape=%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 " reason=%s\n",
+                                t->name, ggml_type_name(t->type), t->ne[0], t->ne[1], t->ne[2], t->ne[3], reason);
+                    }
+                }
+
+                if (!repacked.empty()) {
+                    // Allocate packed tensors first; the original context allocator skips them.
+                    const size_t alignment = ggml_backend_buft_get_alignment(repack_buft);
+                    const size_t max_size = ggml_backend_buft_get_max_size(repack_buft);
+                    size_t size = 0;
+                    for (auto * t : repacked) {
+                        const size_t bytes = ggml_backend_buft_get_alloc_size(repack_buft, t);
+                        const size_t padding = (alignment - bytes % alignment) % alignment;
+                        if (bytes > max_size - size || padding > max_size - size - bytes) {
+                            throw std::runtime_error("vision repack buffer exceeds maximum size");
+                        }
+                        size += bytes + padding;
+                    }
+                    ctx_clip.buf_repack.reset(ggml_backend_buft_alloc_buffer(repack_buft, size));
+                    if (!ctx_clip.buf_repack) {
+                        throw std::runtime_error("failed to allocate vision repack buffer");
+                    }
+                    ggml_backend_buffer_set_usage(ctx_clip.buf_repack.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    auto alloc = ggml_tallocr_new(ctx_clip.buf_repack.get());
+                    for (auto * t : repacked) {
+                        t->flags |= GGML_TENSOR_FLAG_VISION_REPACK;
+                        if (ggml_tallocr_alloc(&alloc, t) != GGML_STATUS_SUCCESS || !t->extra) {
+                            throw std::runtime_error(string_format("failed to initialize repack traits for %s", t->name));
+                        }
+                    }
+                }
+                if (diagnostic) {
+                    LOG_INF("vision_repack: selected=%zu fallback=%zu repack_buffer_bytes=%zu\n",
+                            repacked.size(), fallback, ctx_clip.buf_repack ? ggml_backend_buffer_get_size(ctx_clip.buf_repack.get()) : 0);
+                }
+            }
             ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
+            if (!ctx_clip.buf) {
+                throw std::runtime_error("failed to allocate canonical mmproj weight buffer");
+            }
             ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
             if (!ctx_clip.no_alloc) {
@@ -3616,14 +3800,20 @@ struct clip_model_loader {
                         throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                     }
                     size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buft_is_host(buft)) {
+                    if (ggml_backend_buft_is_host(buft) && cur->buffer != ctx_clip.buf_repack.get()) {
                         // for the CPU and Metal backend, we can read directly into the tensor
                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                     } else {
                         // read into a temporary buffer first, then copy to device memory
                         read_buf.resize(num_bytes);
                         fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
+                        if (!fin) {
+                            throw std::runtime_error(string_format("failed to read tensor %s", cur->name));
+                        }
                         ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+                    }
+                    if (!fin) {
+                        throw std::runtime_error(string_format("failed to read tensor %s", cur->name));
                     }
                     data_loaded += num_bytes;
                     if (progress_callback && total_data_size > 0) {
@@ -3764,7 +3954,13 @@ struct clip_model_loader {
     // only initialize backend buffers, but do not allocate them yet
     static support_info_graph reserve_compute_meta(clip_ctx & ctx_clip, const clip_image_f32_batch & batch) {
         ggml_cgraph * gf = clip_get_graph_builder(&ctx_clip, batch)->build();
-        ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
+        if (!vision_repack_graph_supported(ctx_clip, gf)) {
+            throw std::runtime_error("unsafe vision repack reserve graph");
+        }
+        const bool reserved = ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
+        if (ctx_clip.buf_repack && !reserved) {
+            throw std::runtime_error("failed to reserve vision repack graph");
+        }
 
         ctx_clip.mem_compute.clear();
         for (size_t i = 0; i < ctx_clip.backend_ptrs.size(); ++i) {
@@ -4428,7 +4624,17 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
     // if buffers are not allocated, we need to do a warmup run to allocate them
     if (!ctx->is_allocated) {
         const auto warmup_span = phase_event("vision", "VISION_INTERNAL_WARMUP_START", phase_kind::START);
-        clip_model_loader::warmup(*ctx, *params->imgs);
+        if (ctx->buf_repack) {
+            try {
+                clip_model_loader::warmup(*ctx, *params->imgs);
+            } catch (const std::runtime_error & e) {
+                phase_event("vision", "VISION_INTERNAL_WARMUP_END", phase_kind::END, warmup_span);
+                LOG_ERR("%s: %s\n", __func__, e.what());
+                return false;
+            }
+        } else {
+            clip_model_loader::warmup(*ctx, *params->imgs);
+        }
         phase_event("vision", "VISION_INTERNAL_WARMUP_END", phase_kind::END, warmup_span);
     }
 
@@ -4441,7 +4647,10 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
     const auto graph_span = phase_event("vision", "VISION_GRAPH_PREP_START", phase_kind::START);
     ggml_backend_sched_reset(ctx->sched.get());
     ggml_cgraph * gf = clip_get_graph_builder(ctx, imgs, params)->build();
-    ggml_backend_sched_alloc_graph(ctx->sched.get(), gf);
+    if (!vision_repack_graph_supported(*ctx, gf) || !ggml_backend_sched_alloc_graph(ctx->sched.get(), gf)) {
+        LOG_ERR("%s: failed to allocate vision graph\n", __func__);
+        return false;
+    }
     phase_event("vision", "VISION_GRAPH_PREP_END", phase_kind::END, graph_span);
     const auto input_span = phase_event("vision", "VISION_INPUT_SETUP_START", phase_kind::START);
 

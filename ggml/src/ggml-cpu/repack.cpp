@@ -4707,6 +4707,13 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                 return &q8_0_4x4_q8_0;
             }
         }
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__APPLE__) && \
+    !defined(__ARM_FEATURE_DOTPROD) && !defined(__ARM_FEATURE_MATMUL_INT8) && \
+    !defined(__ARM_FEATURE_SVE) && !defined(__ARM_FEATURE_SME)
+        if ((cur->flags & GGML_TENSOR_FLAG_VISION_REPACK) && ggml_cpu_has_neon() && cur->ne[1] % 4 == 0) {
+            return &q8_0_4x8_q8_0;
+        }
+#endif
         if (ggml_cpu_has_riscv_v()) {
             #if defined __riscv_zvfh
             switch (__riscv_vlenb() * 8) {
